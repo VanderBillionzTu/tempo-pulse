@@ -41,7 +41,19 @@ export const usePulseStore = defineStore("pulse", () => {
     await invoke("set_running", { running });
   }
 
+  async function pomodoroAction(
+    action: "start" | "pause" | "resume" | "next" | "skip" | "reset" | "reset_all",
+  ) {
+    await invoke("pomodoro_action", { action });
+  }
+
+  async function setPomodoroNote(note: string | null) {
+    await invoke("set_pomodoro_note", { note });
+  }
+
   const running = computed(() => snapshot.value?.running ?? false);
+  const mode = computed(() => snapshot.value?.mode ?? "schedule");
+  const pomodoro = computed(() => snapshot.value?.pomodoro ?? null);
   const state = computed(() => snapshot.value?.state ?? null);
   /** 空闲/停止时用 gruvbox 中性灰 */
   const color = computed(() => state.value?.color ?? "#928374");
@@ -65,7 +77,11 @@ export const usePulseStore = defineStore("pulse", () => {
     init,
     skipCurrentBlock,
     setRunning,
+    pomodoroAction,
+    setPomodoroNote,
     running,
+    mode,
+    pomodoro,
     state,
     color,
     countdownText,

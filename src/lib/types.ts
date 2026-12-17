@@ -70,11 +70,38 @@ export interface LegalDaysSettings {
 }
 
 export type ThemeName = "dark" | "light";
+export type TimerMode = "schedule" | "pomodoro";
+export type PomodoroPhase = "focus" | "shortBreak" | "longBreak";
+
+export interface PomodoroSettings {
+  focusMins: number;
+  shortBreakMins: number;
+  longBreakMins: number;
+  longBreakInterval: number;
+  focusStateId: string | null;
+  shortBreakStateId: string | null;
+  longBreakStateId: string | null;
+  autoAdvance: boolean;
+}
+
+export interface PomodoroSnapshot {
+  phase: PomodoroPhase;
+  round: number;
+  totalRounds: number;
+  paused: boolean;
+  waitingNext: boolean;
+  completedToday: number;
+  note: string | null;
+}
 
 export interface Settings {
   mini: MiniSettings;
   restScreen: RestScreenSettings;
   legalDays: LegalDaysSettings;
+  /** 当前计时模式：时间表或番茄钟（平级） */
+  mode: TimerMode;
+  /** 番茄钟可配置参数 */
+  pomodoro: PomodoroSettings;
   /** 节奏总开关；停止时不计时、不提醒（与 Rust 侧同步） */
   running: boolean;
   /** 是否完成过新手引导 */
@@ -112,6 +139,10 @@ export interface PulseSnapshot {
   isIdle: boolean;
   /** 总开关；false 时其余字段清零（已停止） */
   running: boolean;
+  /** 当前生效计时模式 */
+  mode: TimerMode;
+  /** 番茄钟附加快照信息（schedule 模式为 null） */
+  pomodoro: PomodoroSnapshot | null;
 }
 
 export interface TransitionPayload {

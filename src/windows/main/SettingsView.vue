@@ -62,8 +62,8 @@ onMounted(async () => {
 
 const dirty = computed(() => {
   if (!working.value || !config.settings) return false;
-  const { mini: _mini, ...w } = working.value;
-  const { mini: _m, ...c } = config.settings;
+  const { mini: _mini, mode: _mode, pomodoro: _pomo, ...w } = working.value;
+  const { mini: _m, mode: _cm, pomodoro: _cp, ...c } = config.settings;
   return JSON.stringify(w) !== JSON.stringify(c);
 });
 

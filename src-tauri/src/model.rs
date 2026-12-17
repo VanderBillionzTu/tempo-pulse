@@ -182,6 +182,69 @@ pub fn migrate_legacy_legal_days(cfg: &mut AppConfig) -> bool {
     }
 }
 
+/// 计时模式：时间表（按墙钟时间块自动推进）与番茄钟（相对倒计时循环）完全平级
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TimerMode {
+    #[default]
+    Schedule,
+    Pomodoro,
+}
+
+fn default_focus_mins() -> u32 {
+    25
+}
+fn default_short_break_mins() -> u32 {
+    5
+}
+fn default_long_break_mins() -> u32 {
+    15
+}
+fn default_long_break_interval() -> u32 {
+    4
+}
+
+/// 番茄钟可配置参数：各阶段时长、长休轮数、绑定的状态与是否自动进入下一段
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PomodoroSettings {
+    #[serde(default = "default_focus_mins")]
+    pub focus_mins: u32,
+    #[serde(default = "default_short_break_mins")]
+    pub short_break_mins: u32,
+    #[serde(default = "default_long_break_mins")]
+    pub long_break_mins: u32,
+    #[serde(default = "default_long_break_interval")]
+    pub long_break_interval: u32,
+    /// 专注阶段绑定的状态 id（空则自动匹配第一个 focus 状态）
+    #[serde(default)]
+    pub focus_state_id: Option<String>,
+    /// 短休阶段绑定的状态 id（空则自动匹配第一个 rest 状态）
+    #[serde(default)]
+    pub short_break_state_id: Option<String>,
+    /// 长休阶段绑定的状态 id（空则自动匹配第一个 rest 状态）
+    #[serde(default)]
+    pub long_break_state_id: Option<String>,
+    /// 阶段归零后是否自动开始下一阶段；false 时提醒并停在等待手动开始
+    #[serde(default = "default_true")]
+    pub auto_advance: bool,
+}
+
+impl Default for PomodoroSettings {
+    fn default() -> Self {
+        Self {
+            focus_mins: default_focus_mins(),
+            short_break_mins: default_short_break_mins(),
+            long_break_mins: default_long_break_mins(),
+            long_break_interval: default_long_break_interval(),
+            focus_state_id: None,
+            short_break_state_id: None,
+            long_break_state_id: None,
+            auto_advance: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -189,6 +252,12 @@ pub struct Settings {
     pub rest_screen: RestScreenSettings,
     #[serde(default = "default_legal_days")]
     pub legal_days: LegalDaysSettings,
+    /// 当前生效的计时模式（老配置缺此字段默认 schedule）
+    #[serde(default)]
+    pub mode: TimerMode,
+    /// 番茄钟模式配置（老配置缺此字段自动补 25/5/15/4 默认档）
+    #[serde(default)]
+    pub pomodoro: PomodoroSettings,
     /// 是否在跑节奏；停止后引擎不计时、不弹休息屏、不发通知
     /// （老配置缺此字段时默认 true，升级用户行为不变）
     #[serde(default = "default_true")]
@@ -258,6 +327,8 @@ impl Default for AppConfig {
                     strictness: "skippable".into(),
                 },
                 legal_days: default_legal_days(),
+                mode: TimerMode::Schedule,
+                pomodoro: PomodoroSettings::default(),
                 // 新装默认停止 + 未引导：由新手引导完成后开始
                 running: false,
                 onboarded: false,
@@ -557,5 +628,26 @@ mod tests {
         let cfg: AppConfig = serde_json::from_value(json).unwrap();
         assert_eq!(cfg.schedules.len(), 1);
         assert_eq!(cfg.schedules[0].active_days, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn legacy_config_defaults_to_schedule_mode_and_default_pomodoro() {
+        let json = serde_json::json!({
+            "states": [],
+            "schedules": [],
+            "settings": {
+                "mini": {"x": null, "y": null, "visible": true},
+                "restScreen": {"bgType": "color", "bgValue": "#000000", "title": "t", "strictness": "skippable"},
+                "autostart": false,
+                "notifications": true
+            }
+        });
+        let cfg: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.settings.mode, TimerMode::Schedule);
+        assert_eq!(cfg.settings.pomodoro.focus_mins, 25);
+        assert_eq!(cfg.settings.pomodoro.short_break_mins, 5);
+        assert_eq!(cfg.settings.pomodoro.long_break_mins, 15);
+        assert_eq!(cfg.settings.pomodoro.long_break_interval, 4);
+        assert!(cfg.settings.pomodoro.auto_advance);
     }
 }

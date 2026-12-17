@@ -2,13 +2,38 @@
 //! 引擎跑在 Rust 进程，窗口只是订阅者。
 
 use crate::holidays::HolidayStore;
-use crate::model::{weekday_index, LegalDaysSettings, PulseState, Schedule, StateKind};
+use crate::model::{
+    weekday_index, LegalDaysSettings, PomodoroSettings, PulseState, Schedule, StateKind, TimerMode,
+};
 use crate::state::AppState;
 use crate::{tray, windows};
-use chrono::{Local, NaiveDate, NaiveTime, Timelike};
+use chrono::{Duration, Local, NaiveDate, NaiveTime, Timelike};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
+
+/// 番茄钟当前所处阶段
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PomodoroPhase {
+    #[default]
+    Focus,
+    ShortBreak,
+    LongBreak,
+}
+
+/// 番茄钟快照附加信息（仅 pomodoro 模式下填充）
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PomodoroSnapshot {
+    pub phase: PomodoroPhase,
+    pub round: u32,
+    pub total_rounds: u32,
+    pub paused: bool,
+    pub waiting_next: bool,
+    pub completed_today: u32,
+    pub note: Option<String>,
+}
 
 /// 引擎每秒推送的快照，也是 tick / transition 事件的载荷
 #[derive(Clone, Debug, Serialize)]
@@ -29,12 +54,189 @@ pub struct PulseSnapshot {
     pub is_idle: bool,
     /// 总开关是否开启；停止时其余字段清零
     pub running: bool,
+    /// 当前生效的计时模式
+    pub mode: TimerMode,
+    /// 番茄钟专属快照信息（schedule 模式下为 None）
+    pub pomodoro: Option<PomodoroSnapshot>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Skipped {
     pub block_id: String,
     pub date: NaiveDate,
+}
+
+/// 番茄钟运行态（纯内存状态机，支持暂停、跳过、重置与跨天完成数归零）
+#[derive(Clone, Debug)]
+pub struct PomodoroRuntime {
+    pub initialized: bool,
+    pub phase: PomodoroPhase,
+    pub round: u32,
+    pub remaining_secs: i64,
+    pub total_secs: i64,
+    pub paused: bool,
+    pub waiting_next: bool,
+    pub note: Option<String>,
+    pub completed_today: u32,
+    pub completed_date: NaiveDate,
+    pub seq: u64,
+}
+
+impl Default for PomodoroRuntime {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            phase: PomodoroPhase::Focus,
+            round: 1,
+            remaining_secs: 25 * 60,
+            total_secs: 25 * 60,
+            paused: false,
+            waiting_next: false,
+            note: None,
+            completed_today: 0,
+            completed_date: Local::now().date_naive(),
+            seq: 1,
+        }
+    }
+}
+
+impl PomodoroRuntime {
+    pub fn phase_secs(cfg: &PomodoroSettings, phase: PomodoroPhase) -> i64 {
+        let mins = match phase {
+            PomodoroPhase::Focus => cfg.focus_mins.max(1),
+            PomodoroPhase::ShortBreak => cfg.short_break_mins.max(1),
+            PomodoroPhase::LongBreak => cfg.long_break_mins.max(1),
+        };
+        mins as i64 * 60
+    }
+
+    pub fn next_phase(&self, cfg: &PomodoroSettings) -> (PomodoroPhase, u32) {
+        let interval = cfg.long_break_interval.max(1);
+        match self.phase {
+            PomodoroPhase::Focus => {
+                if self.round >= interval {
+                    (PomodoroPhase::LongBreak, self.round)
+                } else {
+                    (PomodoroPhase::ShortBreak, self.round)
+                }
+            }
+            PomodoroPhase::ShortBreak => (PomodoroPhase::Focus, self.round + 1),
+            PomodoroPhase::LongBreak => (PomodoroPhase::Focus, 1),
+        }
+    }
+
+    pub fn ensure_initialized(&mut self, cfg: &PomodoroSettings, today: NaiveDate) {
+        if self.completed_date != today {
+            self.completed_date = today;
+            self.completed_today = 0;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.phase = PomodoroPhase::Focus;
+            self.round = 1;
+            self.total_secs = Self::phase_secs(cfg, PomodoroPhase::Focus);
+            self.remaining_secs = self.total_secs;
+            self.paused = false;
+            self.waiting_next = false;
+            self.seq = self.seq.max(1);
+        }
+    }
+
+    /// 推进 1 秒。若因 auto_advance=false 停在等待手动下一段，返回刚完成的阶段以便发通知。
+    pub fn tick_one_sec(
+        &mut self,
+        cfg: &PomodoroSettings,
+        today: NaiveDate,
+    ) -> Option<PomodoroPhase> {
+        self.ensure_initialized(cfg, today);
+        if self.paused || self.waiting_next {
+            return None;
+        }
+        if self.remaining_secs > 1 {
+            self.remaining_secs -= 1;
+            return None;
+        }
+        // 本阶段结束
+        let finished = self.phase;
+        if finished == PomodoroPhase::Focus {
+            self.completed_today += 1;
+        }
+        let (next_phase, next_round) = self.next_phase(cfg);
+        self.phase = next_phase;
+        self.round = next_round;
+        self.total_secs = Self::phase_secs(cfg, next_phase);
+        self.remaining_secs = self.total_secs;
+        self.seq += 1;
+        if cfg.auto_advance {
+            self.paused = false;
+            self.waiting_next = false;
+            None
+        } else {
+            self.paused = true;
+            self.waiting_next = true;
+            Some(finished)
+        }
+    }
+
+    /// 跳过当前阶段，直接切入下一阶段并开始计时（不增加完成番茄数）
+    pub fn skip_phase(&mut self, cfg: &PomodoroSettings, today: NaiveDate) {
+        self.ensure_initialized(cfg, today);
+        let (next_phase, next_round) = self.next_phase(cfg);
+        self.phase = next_phase;
+        self.round = next_round;
+        self.total_secs = Self::phase_secs(cfg, next_phase);
+        self.remaining_secs = self.total_secs;
+        self.paused = false;
+        self.waiting_next = false;
+        self.seq += 1;
+    }
+
+    /// 从等待确认态进入下一阶段开始倒计时
+    pub fn start_next(&mut self, cfg: &PomodoroSettings, today: NaiveDate) {
+        self.ensure_initialized(cfg, today);
+        self.waiting_next = false;
+        self.paused = false;
+        self.seq += 1;
+    }
+
+    /// 重置当前阶段剩余时间
+    pub fn reset_current(&mut self, cfg: &PomodoroSettings, today: NaiveDate) {
+        self.ensure_initialized(cfg, today);
+        self.total_secs = Self::phase_secs(cfg, self.phase);
+        self.remaining_secs = self.total_secs;
+        self.waiting_next = false;
+        self.seq += 1;
+    }
+
+    /// 重置整套番茄周期回到第 1 轮专注
+    pub fn reset_all(&mut self, cfg: &PomodoroSettings, today: NaiveDate) {
+        self.initialized = true;
+        self.completed_date = today;
+        self.phase = PomodoroPhase::Focus;
+        self.round = 1;
+        self.total_secs = Self::phase_secs(cfg, PomodoroPhase::Focus);
+        self.remaining_secs = self.total_secs;
+        self.paused = false;
+        self.waiting_next = false;
+        self.seq += 1;
+    }
+
+    /// 配置变更时同步修正总时长（若尚未跑动或处于等待态则直接刷新剩余时间）
+    pub fn sync_config(&mut self, cfg: &PomodoroSettings, running: bool, today: NaiveDate) {
+        self.ensure_initialized(cfg, today);
+        let interval = cfg.long_break_interval.max(1);
+        if self.round > interval {
+            self.round = interval;
+        }
+        let target = Self::phase_secs(cfg, self.phase);
+        if !running || self.waiting_next || self.remaining_secs == self.total_secs {
+            self.total_secs = target;
+            self.remaining_secs = target;
+        } else {
+            self.total_secs = target;
+            self.remaining_secs = self.remaining_secs.min(target);
+        }
+    }
 }
 
 /// 引擎运行期记忆（跨 tick 需要保留的判断依据）
@@ -50,6 +252,8 @@ pub struct EngineState {
     pub rest_dismissed_block: Option<String>,
     /// 已发送过结束预告的块 id（专注/摸鱼类，每块只发一次）
     pub pre_end_sent: Option<String>,
+    /// 番茄钟模式运行态
+    pub pomodoro: PomodoroRuntime,
 }
 
 impl EngineState {
@@ -216,6 +420,8 @@ pub fn compute_snapshot(
                 now: format!("{}:{}:{}", time.hour(), time.minute(), time.second()),
                 is_idle,
                 running,
+                mode: TimerMode::Schedule,
+                pomodoro: None,
             }
         }
         None => {
@@ -239,6 +445,8 @@ pub fn compute_snapshot(
                 now: format!("{}:{}:{}", time.hour(), time.minute(), time.second()),
                 is_idle: true,
                 running,
+                mode: TimerMode::Schedule,
+                pomodoro: None,
             }
         }
     };
@@ -258,24 +466,137 @@ pub fn compute_snapshot(
     snap
 }
 
+/// 按番茄阶段解析绑定的状态：显式配置的 id → 默认对应类型首个状态 → 任意首个状态
+pub fn resolve_pomodoro_state(
+    states: &[PulseState],
+    cfg: &PomodoroSettings,
+    phase: PomodoroPhase,
+) -> Option<PulseState> {
+    let (wanted_id, fallback_kind) = match phase {
+        PomodoroPhase::Focus => (cfg.focus_state_id.as_deref(), StateKind::Focus),
+        PomodoroPhase::ShortBreak => (cfg.short_break_state_id.as_deref(), StateKind::Rest),
+        PomodoroPhase::LongBreak => (cfg.long_break_state_id.as_deref(), StateKind::Rest),
+    };
+    if let Some(id) = wanted_id {
+        if let Some(found) = states.iter().find(|s| s.id == id) {
+            return Some(found.clone());
+        }
+    }
+    states
+        .iter()
+        .find(|s| s.kind == fallback_kind)
+        .or_else(|| states.first())
+        .cloned()
+}
+
+/// 计算番茄钟模式下的完整快照（结构与时间表模式完全一致，全部视图自动复用）
+pub fn compute_pomodoro_snapshot(
+    states: &[PulseState],
+    cfg: &PomodoroSettings,
+    rt: &PomodoroRuntime,
+    running: bool,
+    time: NaiveTime,
+) -> PulseSnapshot {
+    let now_str = format!("{}:{}:{}", time.hour(), time.minute(), time.second());
+    let total_rounds = cfg.long_break_interval.max(1);
+    let current_state = resolve_pomodoro_state(states, cfg, rt.phase);
+    let (next_phase, _) = rt.next_phase(cfg);
+    let next_label = resolve_pomodoro_state(states, cfg, next_phase).map(|s| s.label);
+
+    let pomo_snap = PomodoroSnapshot {
+        phase: rt.phase,
+        round: rt.round.min(total_rounds),
+        total_rounds,
+        paused: rt.paused,
+        waiting_next: rt.waiting_next,
+        completed_today: rt.completed_today,
+        note: rt.note.clone(),
+    };
+
+    if !running {
+        return PulseSnapshot {
+            state: None,
+            block_note: rt.note.clone(),
+            block_id: None,
+            remaining_secs: rt.remaining_secs.max(0),
+            progress: 0.0,
+            next_at: None,
+            next_state_label: next_label,
+            schedule_name: Some("番茄钟".into()),
+            now: now_str,
+            is_idle: true,
+            running: false,
+            mode: TimerMode::Pomodoro,
+            pomodoro: Some(pomo_snap),
+        };
+    }
+
+    let progress = if rt.total_secs > 0 {
+        ((rt.total_secs - rt.remaining_secs) as f64 / rt.total_secs as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let next_at = if !rt.paused && !rt.waiting_next {
+        let eta = time + Duration::seconds(rt.remaining_secs.max(0));
+        Some(format!("{:02}:{:02}", eta.hour(), eta.minute()))
+    } else {
+        None
+    };
+
+    PulseSnapshot {
+        state: current_state,
+        block_note: rt.note.clone(),
+        block_id: if rt.waiting_next {
+            None
+        } else {
+            Some(format!("pomo-{}", rt.seq))
+        },
+        remaining_secs: rt.remaining_secs.max(0),
+        progress,
+        next_at,
+        next_state_label: next_label,
+        schedule_name: Some(format!("番茄钟 · 第 {}/{} 轮", rt.round.min(total_rounds), total_rounds)),
+        now: now_str,
+        is_idle: rt.waiting_next,
+        running: true,
+        mode: TimerMode::Pomodoro,
+        pomodoro: Some(pomo_snap),
+    }
+}
+
 // ---------- 运行时部分 ----------
 
 pub fn current_snapshot(app: &AppHandle) -> PulseSnapshot {
     let st = app.state::<AppState>();
     let now = Local::now();
     let config = st.config.read().unwrap();
-    let engine = st.engine.read().unwrap();
+    let mut engine = st.engine.write().unwrap();
     let store = st.holidays.read().unwrap();
-    compute_snapshot(
-        &config.schedules,
-        &config.states,
-        Some(&config.settings.legal_days),
-        Some(&store),
-        config.settings.running,
-        now.date_naive(),
-        now.time(),
-        engine.skipped.as_ref(),
-    )
+    match config.settings.mode {
+        TimerMode::Schedule => compute_snapshot(
+            &config.schedules,
+            &config.states,
+            Some(&config.settings.legal_days),
+            Some(&store),
+            config.settings.running,
+            now.date_naive(),
+            now.time(),
+            engine.skipped.as_ref(),
+        ),
+        TimerMode::Pomodoro => {
+            engine
+                .pomodoro
+                .ensure_initialized(&config.settings.pomodoro, now.date_naive());
+            compute_pomodoro_snapshot(
+                &config.states,
+                &config.settings.pomodoro,
+                &engine.pomodoro,
+                config.settings.running,
+                now.time(),
+            )
+        }
+    }
 }
 
 pub fn emit_tick(app: &AppHandle, snap: &PulseSnapshot) {
@@ -318,30 +639,49 @@ fn tick_once(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             engine.skipped = None;
         }
     }
-    let snap = compute_snapshot(
-        &config.schedules,
-        &config.states,
-        Some(&config.settings.legal_days),
-        Some(&store),
-        config.settings.running,
-        now.date_naive(),
-        now.time(),
-        engine.skipped.as_ref(),
-    );
+
     let notifications = config.settings.notifications;
     let running = config.settings.running;
     let end_reminders = config.settings.end_reminders;
+    let mode = config.settings.mode;
+
+    let mut finished_waiting: Option<PomodoroPhase> = None;
+    let snap = match mode {
+        TimerMode::Schedule => compute_snapshot(
+            &config.schedules,
+            &config.states,
+            Some(&config.settings.legal_days),
+            Some(&store),
+            running,
+            now.date_naive(),
+            now.time(),
+            engine.skipped.as_ref(),
+        ),
+        TimerMode::Pomodoro => {
+            engine
+                .pomodoro
+                .ensure_initialized(&config.settings.pomodoro, now.date_naive());
+            if running {
+                finished_waiting = engine
+                    .pomodoro
+                    .tick_one_sec(&config.settings.pomodoro, now.date_naive());
+            }
+            compute_pomodoro_snapshot(
+                &config.states,
+                &config.settings.pomodoro,
+                &engine.pomodoro,
+                running,
+                now.time(),
+            )
+        }
+    };
     drop(config);
     drop(store);
 
     // 停止中：不检测切换、不通知、不弹休息屏，只推快照
     if !running {
         let need_cleanup = engine.last_block_id.is_some();
-        engine.last_block_id = None;
-        engine.last_state = None;
-        engine.rest_dismissed_block = None;
-        engine.pre_end_sent = None;
-        engine.skipped = None;
+        engine.reset();
         drop(engine);
         if need_cleanup {
             windows::hide_rest(app);
@@ -352,11 +692,34 @@ fn tick_once(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let in_rest = snap
-        .state
-        .as_ref()
-        .map(|s| s.kind == StateKind::Rest)
-        .unwrap_or(false);
+    // 番茄钟手动确认模式：阶段刚归零且停在等待下一段时，发出系统提醒并收起休息屏
+    if let Some(finished) = finished_waiting {
+        if notifications {
+            let phase_name = match finished {
+                PomodoroPhase::Focus => "专注",
+                PomodoroPhase::ShortBreak => "短休息",
+                PomodoroPhase::LongBreak => "长休息",
+            };
+            let next_name = snap
+                .state
+                .as_ref()
+                .map(|s| s.label.as_str())
+                .unwrap_or("下一阶段");
+            let _ = app
+                .notification()
+                .builder()
+                .title("番茄阶段已完成")
+                .body(format!("{phase_name}已结束，点击「开始下一段」进入「{next_name}」"))
+                .show();
+        }
+    }
+
+    let in_rest = !snap.is_idle
+        && snap
+            .state
+            .as_ref()
+            .map(|s| s.kind == StateKind::Rest)
+            .unwrap_or(false);
 
     // 状态反应 · 结束预告：专注类提前 5 分钟、摸鱼类提前 2 分钟各提醒一次。
     // 同一块只发一次（记 block_id），空闲/跳过/短块不触发。
@@ -403,24 +766,25 @@ fn tick_once(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             serde_json::json!({ "from": from_state, "to": &snap, "timeDriven": time_driven });
         let _ = app.emit(crate::EV_TRANSITION, &payload);
 
-        // 系统通知
-        if notifications {
+        // 系统通知（手动等待下一段时已有专门提醒，不重复发）
+        if notifications && !snap.is_idle {
             if let Some(state) = &snap.state {
-                let until = snap.next_at.clone().unwrap_or_default();
+                let until = snap
+                    .next_at
+                    .as_deref()
+                    .map(|t| format!("，直到 {t}"))
+                    .unwrap_or_default();
                 let note = snap
                     .block_note
                     .as_deref()
                     .filter(|n| !n.trim().is_empty())
-                    .map(|n| format!(" · 📝 {n}"))
+                    .map(|n| format!(" · {n}"))
                     .unwrap_or_default();
                 let _ = app
                     .notification()
                     .builder()
                     .title("节奏切换")
-                    .body(format!(
-                        "进入「{}」，直到 {}{}",
-                        state.label, until, note
-                    ))
+                    .body(format!("进入「{}」{}{}", state.label, until, note))
                     .show();
             }
         }
@@ -832,5 +1196,103 @@ mod tests {
         let (from, time_driven) = detect_block_switch(&mut engine, &entered).unwrap();
         assert_eq!(from, None);
         assert!(time_driven);
+    }
+
+    // ---------- 番茄钟模式状态机测试 ----------
+
+    #[test]
+    fn pomodoro_full_cycle_focus_short_and_long_break() {
+        let cfg = PomodoroSettings {
+            focus_mins: 1,
+            short_break_mins: 1,
+            long_break_mins: 2,
+            long_break_interval: 2,
+            auto_advance: true,
+            ..PomodoroSettings::default()
+        };
+        let mut rt = PomodoroRuntime::default();
+        let d = friday();
+        rt.ensure_initialized(&cfg, d);
+        assert_eq!(rt.phase, PomodoroPhase::Focus);
+        assert_eq!(rt.round, 1);
+
+        // 第 1 轮专注走完 60 秒 -> 短休息
+        for _ in 0..60 {
+            rt.tick_one_sec(&cfg, d);
+        }
+        assert_eq!(rt.phase, PomodoroPhase::ShortBreak);
+        assert_eq!(rt.completed_today, 1);
+        assert_eq!(rt.round, 1);
+
+        // 短休息走完 -> 第 2 轮专注
+        for _ in 0..60 {
+            rt.tick_one_sec(&cfg, d);
+        }
+        assert_eq!(rt.phase, PomodoroPhase::Focus);
+        assert_eq!(rt.round, 2);
+
+        // 第 2 轮专注走完 -> 长休息（interval = 2）
+        for _ in 0..60 {
+            rt.tick_one_sec(&cfg, d);
+        }
+        assert_eq!(rt.phase, PomodoroPhase::LongBreak);
+        assert_eq!(rt.completed_today, 2);
+        assert_eq!(rt.remaining_secs, 120);
+
+        // 长休息走完 -> 回到第 1 轮专注
+        for _ in 0..120 {
+            rt.tick_one_sec(&cfg, d);
+        }
+        assert_eq!(rt.phase, PomodoroPhase::Focus);
+        assert_eq!(rt.round, 1);
+    }
+
+    #[test]
+    fn pomodoro_manual_mode_waits_for_confirmation() {
+        let cfg = PomodoroSettings {
+            focus_mins: 1,
+            short_break_mins: 1,
+            auto_advance: false,
+            ..PomodoroSettings::default()
+        };
+        let mut rt = PomodoroRuntime::default();
+        let d = friday();
+        rt.ensure_initialized(&cfg, d);
+        let mut finished = None;
+        for _ in 0..60 {
+            finished = rt.tick_one_sec(&cfg, d);
+        }
+        assert_eq!(finished, Some(PomodoroPhase::Focus));
+        assert!(rt.waiting_next);
+        assert!(rt.paused);
+        assert_eq!(rt.phase, PomodoroPhase::ShortBreak);
+        // 等待期间不扣秒
+        let before = rt.remaining_secs;
+        rt.tick_one_sec(&cfg, d);
+        assert_eq!(rt.remaining_secs, before);
+
+        // 手动点开始下一段后恢复倒计时
+        rt.start_next(&cfg, d);
+        assert!(!rt.waiting_next);
+        assert!(!rt.paused);
+        rt.tick_one_sec(&cfg, d);
+        assert_eq!(rt.remaining_secs, before - 1);
+    }
+
+    #[test]
+    fn pomodoro_skip_does_not_increment_completed_and_pause_freezes() {
+        let cfg = PomodoroSettings::default();
+        let mut rt = PomodoroRuntime::default();
+        let d = friday();
+        rt.ensure_initialized(&cfg, d);
+        rt.paused = true;
+        let rem = rt.remaining_secs;
+        rt.tick_one_sec(&cfg, d);
+        assert_eq!(rt.remaining_secs, rem);
+
+        rt.skip_phase(&cfg, d);
+        assert_eq!(rt.phase, PomodoroPhase::ShortBreak);
+        assert_eq!(rt.completed_today, 0);
+        assert!(!rt.paused);
     }
 }

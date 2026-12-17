@@ -2,7 +2,9 @@
 //! 落盘 → 广播 config-changed → 立即推一次 tick，保证所有窗口一致。
 
 use crate::engine::{self, Skipped};
-use crate::model::{self, AppConfig, PulseState, Schedule, Settings, StateKind};
+use crate::model::{
+    self, AppConfig, PomodoroSettings, PulseState, Schedule, Settings, StateKind, TimerMode,
+};
 use crate::state::AppState;
 use crate::windows;
 use chrono::Local;
@@ -49,11 +51,15 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     {
         let st = app.state::<AppState>();
         let mut cfg = st.config.write().unwrap();
-        // 迷你窗位置由窗口层管理，防止前端旧值覆盖
+        // 迷你窗位置、计时模式与番茄钟配置有各自独立通道，防止设置页旧副本覆盖
         let (px, py) = (cfg.settings.mini.x, cfg.settings.mini.y);
+        let mode = cfg.settings.mode;
+        let pomodoro = cfg.settings.pomodoro.clone();
         cfg.settings = settings;
         cfg.settings.mini.x = px;
         cfg.settings.mini.y = py;
+        cfg.settings.mode = mode;
+        cfg.settings.pomodoro = pomodoro;
         model::save(&st.config_path, &cfg).map_err(|e| e.to_string())?;
     }
 

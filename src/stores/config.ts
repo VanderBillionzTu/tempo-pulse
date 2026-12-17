@@ -1,7 +1,14 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, PulseState, Schedule, Settings } from "../lib/types";
+import type {
+  AppConfig,
+  PomodoroSettings,
+  PulseState,
+  Schedule,
+  Settings,
+  TimerMode,
+} from "../lib/types";
 import { onConfigChanged } from "../lib/events";
 import { applyTheme } from "../lib/theme";
 
@@ -36,6 +43,14 @@ export const useConfigStore = defineStore("config", () => {
     await invoke("save_settings", { settings });
   }
 
+  async function setTimerMode(mode: TimerMode) {
+    await invoke("set_timer_mode", { mode });
+  }
+
+  async function savePomodoroSettings(pomodoro: PomodoroSettings) {
+    await invoke("save_pomodoro_settings", { pomodoro });
+  }
+
   async function setMiniVisible(visible: boolean) {
     await invoke("set_mini_visible", { visible });
   }
@@ -61,6 +76,8 @@ export const useConfigStore = defineStore("config", () => {
     saveStates,
     saveSchedules,
     saveSettings,
+    setTimerMode,
+    savePomodoroSettings,
     setMiniVisible,
     saveRestBgImage,
     states,

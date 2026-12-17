@@ -10,9 +10,16 @@ onMounted(() => pulse.init());
 onUnmounted(() => (menuOpen.value = false));
 
 const running = computed(() => pulse.running);
+const isPomodoro = computed(() => pulse.mode === "pomodoro");
+const pomo = computed(() => pulse.pomodoro);
 const shownColor = computed(() => (running.value ? pulse.color : "#928374"));
 const shownEmoji = computed(() => (running.value ? pulse.emoji : "⏸"));
-const shownLabel = computed(() => (running.value ? pulse.label : "已停止"));
+const shownLabel = computed(() => {
+  if (!running.value) return "已停止";
+  if (isPomodoro.value && pomo.value?.waitingNext) return `待进「${pulse.label}」`;
+  if (isPomodoro.value && pomo.value?.paused) return `${pulse.label} · 暂停`;
+  return pulse.label;
+});
 const shownCountdown = computed(() =>
   running.value ? pulse.countdownText : "--:--",
 );
@@ -24,6 +31,17 @@ function toggleMenu() {
 async function toggleRun() {
   menuOpen.value = false;
   await pulse.setRunning(!running.value);
+}
+
+async function togglePomodoroPause() {
+  menuOpen.value = false;
+  if (pomo.value?.waitingNext) {
+    await pulse.pomodoroAction("next");
+  } else if (pomo.value?.paused) {
+    await pulse.pomodoroAction("resume");
+  } else {
+    await pulse.pomodoroAction("pause");
+  }
 }
 
 async function skip() {
@@ -119,11 +137,18 @@ async function hideMini() {
           {{ running ? "⏸ 停止节奏" : "▶ 启动节奏" }}
         </button>
         <button
-          v-if="running && !pulse.isIdle"
+          v-if="running && isPomodoro"
+          class="block w-full px-3 py-2 text-left text-secondary transition hover:bg-raised hover:text-primary"
+          @click="togglePomodoroPause"
+        >
+          {{ pomo?.waitingNext ? "开始下一段" : pomo?.paused ? "继续番茄钟" : "暂停番茄钟" }}
+        </button>
+        <button
+          v-if="running && (!pulse.isIdle || isPomodoro)"
           class="block w-full px-3 py-2 text-left text-secondary transition hover:bg-raised hover:text-primary"
           @click="skip"
         >
-          跳过此段
+          {{ isPomodoro ? "跳过本阶段" : "跳过此段" }}
         </button>
         <button
           class="block w-full px-3 py-2 text-left text-secondary transition hover:bg-raised hover:text-primary"
