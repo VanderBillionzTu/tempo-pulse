@@ -1,8 +1,11 @@
-//! 三窗口生命周期管理：主窗（配置声明）/ 迷你悬浮窗 / 全屏休息屏。
-//! 迷你窗与休息屏由 Rust 按需创建，位置与可见性来自配置。
+//! 窗口生命周期管理：主窗（配置声明）/ 迷你悬浮窗 / 休息屏 / 游戏窗 / 摸鱼网页窗。
+//! 迷你窗与休息屏在启动时按配置创建，游戏窗与网页窗按需创建、关闭即销毁。
 
 use crate::state::AppState;
-use tauri::{AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    webview::NewWindowResponse, AppHandle, Manager, PhysicalPosition, WebviewUrl,
+    WebviewWindowBuilder,
+};
 
 pub const MAIN: &str = "main";
 pub const MINI: &str = "mini";
@@ -12,8 +15,13 @@ pub const GAME: &str = "game";
 const MINI_W: f64 = 232.0;
 const MINI_H: f64 = 72.0;
 
+/// 游戏标准大窗：顶部 36px 自绘顶栏 + 下方 960×540 纯画布（480×270 整数两倍）
 const GAME_W: f64 = 960.0;
-const GAME_H: f64 = 540.0;
+const GAME_H: f64 = 576.0;
+
+/// 游戏迷你摸鱼小窗（300px 以内）：顶部 24px 精简顶栏 + 下方 288×162 纯画布（16:9）
+const GAME_MINI_W: f64 = 288.0;
+const GAME_MINI_H: f64 = 186.0;
 
 const REST_FULL_W: f64 = 900.0;
 const REST_FULL_H: f64 = 640.0;
@@ -22,6 +30,7 @@ const REST_WIN_H: f64 = 520.0;
 
 /// 摸鱼网页入口白名单：id 由前端传入，URL 只能来自这张表。
 /// 远程窗口的 label 不写进任何 capability，页面拿不到 Tauri IPC 权限。
+#[derive(Debug)]
 pub struct WebEntry {
     pub id: &'static str,
     /// Tauri 窗口 label（web- 前缀区分于本地窗口）
@@ -77,6 +86,7 @@ pub fn create_mini(app: &AppHandle) -> tauri::Result<()> {
     .resizable(false)
     .maximizable(false)
     .always_on_top(true)
+    .accept_first_mouse(true)
     .visible(visible);
 
     // macOS 上 skip_taskbar 会把整个应用藏出 Dock（含主窗），只对 Win/Linux 生效
@@ -117,29 +127,88 @@ pub fn create_rest(app: &AppHandle) -> tauri::Result<()> {
         .transparent(true)
         .resizable(true)
         .always_on_top(true)
+        .accept_first_mouse(true)
         .visible(false)
         .build()?;
     Ok(())
 }
 
-/// 打开游戏窗口（摸鱼突击）：已开则 show + set_focus 复用，不存在则创建。
-/// 960×540 固定、无边框自绘顶栏（标题/关闭/拖动区在 game.html 里画）。
-/// 关闭即销毁（lib.rs 的「关闭转隐藏」只拦 MAIN/MINI/REST）。
-pub fn open_game(app: &AppHandle) -> tauri::Result<()> {
+/// 打开游戏窗口（摸鱼突击）：支持迷你小窗（288×186，默认置顶）与标准大窗（960×576）。
+/// 窗口已存在时同步目标尺寸并取消最小化、聚焦复用；关闭即销毁。
+pub fn open_game(app: &AppHandle, mini: bool) -> tauri::Result<()> {
+    let (w, h) = if mini {
+        (GAME_MINI_W, GAME_MINI_H)
+    } else {
+        (GAME_W, GAME_H)
+    };
     if let Some(win) = app.get_webview_window(GAME) {
+        let _ = win.set_size(tauri::LogicalSize::new(w, h));
+        let _ = win.set_always_on_top(mini);
+        let _ = win.unminimize();
         win.show()?;
         win.set_focus()?;
         return Ok(());
     }
-    WebviewWindowBuilder::new(app, GAME, WebviewUrl::App("game.html".into()))
+    let url = if mini {
+        "game.html?mode=mini"
+    } else {
+        "game.html?mode=full"
+    };
+    let win = WebviewWindowBuilder::new(app, GAME, WebviewUrl::App(url.into()))
         .title("摸鱼突击")
-        .inner_size(GAME_W, GAME_H)
+        .inner_size(w, h)
         .decorations(false)
         .resizable(false)
         .maximizable(false)
+        .always_on_top(mini)
+        .accept_first_mouse(true)
         .center()
         .build()?;
+    // 迷你小窗默认贴主屏右下角，减少视觉存在感
+    if mini {
+        if let Ok(Some(monitor)) = app.primary_monitor() {
+            let sf = monitor.scale_factor();
+            let phys_w = (GAME_MINI_W * sf) as i32;
+            let phys_h = (GAME_MINI_H * sf) as i32;
+            let mx = monitor.position().x;
+            let my = monitor.position().y;
+            let mw = monitor.size().width as i32;
+            let mh = monitor.size().height as i32;
+            let margin = (24.0 * sf) as i32;
+            let _ = win.set_position(PhysicalPosition::new(
+                mx + mw - phys_w - margin,
+                my + mh - phys_h - (64.0 * sf) as i32,
+            ));
+        }
+    }
     Ok(())
+}
+
+/// 局内切换游戏窗尺寸（迷你小窗 ↔ 标准大窗），保留游戏进度
+pub fn set_game_window_mode(app: &AppHandle, mini: bool, pin_on_mini: bool) -> Result<(), String> {
+    let win = app
+        .get_webview_window(GAME)
+        .ok_or_else(|| "游戏窗口未打开".to_string())?;
+    let (w, h) = if mini {
+        (GAME_MINI_W, GAME_MINI_H)
+    } else {
+        (GAME_W, GAME_H)
+    };
+    win.set_size(tauri::LogicalSize::new(w, h))
+        .map_err(|e| e.to_string())?;
+    let _ = win.set_always_on_top(mini && pin_on_mini);
+    if !mini {
+        let _ = win.center();
+    }
+    Ok(())
+}
+
+/// 切换游戏窗口置顶状态
+pub fn set_game_always_on_top(app: &AppHandle, on_top: bool) -> Result<(), String> {
+    let win = app
+        .get_webview_window(GAME)
+        .ok_or_else(|| "游戏窗口未打开".to_string())?;
+    win.set_always_on_top(on_top).map_err(|e| e.to_string())
 }
 
 pub fn show_rest(app: &AppHandle) {
@@ -249,10 +318,12 @@ pub fn boss_key(app: &AppHandle) {
         }
         for e in WEB_ENTRIES {
             if let Some(w) = app.get_webview_window(e.label) {
+                let _ = w.unminimize();
                 let _ = w.show();
             }
         }
         if let Some(w) = app.get_webview_window(GAME) {
+            let _ = w.unminimize();
             let _ = w.show();
         }
     }
@@ -279,34 +350,85 @@ pub fn toggle_main(app: &AppHandle) {
     }
 }
 
-/// 白名单检索：查不到说明前端和这张表脱节，直接崩溃（fast-fail）
-fn find_web_entry(id: &str) -> &'static WebEntry {
+/// 桌面端标准 User-Agent，避免远程网页因识别出默认内嵌 WebView 而降级或拦截
+#[cfg(target_os = "macos")]
+const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+#[cfg(not(target_os = "macos"))]
+const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+
+/// 注入到远程摸鱼窗口的轻量导航脚本：支持后退、前进与刷新快捷键，
+/// 不接触任何 Tauri IPC，焦点在输入框时不拦截键盘操作。
+const WEB_NAV_INIT_SCRIPT: &str = r#"
+(function () {
+  if (window.__tpNavBound) return;
+  window.__tpNavBound = true;
+  window.addEventListener('keydown', function (e) {
+    var t = e.target;
+    var tag = t && t.tagName ? t.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) {
+      return;
+    }
+    var mod = e.metaKey || e.ctrlKey;
+    if ((mod || e.altKey) && e.key === 'ArrowLeft') {
+      e.preventDefault();
+      window.history.back();
+    } else if ((mod || e.altKey) && e.key === 'ArrowRight') {
+      e.preventDefault();
+      window.history.forward();
+    } else if ((mod && (e.key === 'r' || e.key === 'R')) || e.key === 'F5') {
+      e.preventDefault();
+      window.location.reload();
+    }
+  }, true);
+})();
+"#;
+
+/// 白名单检索：查不到返回错误，不让命令层崩溃
+fn find_web_entry(id: &str) -> Result<&'static WebEntry, String> {
     WEB_ENTRIES
         .iter()
         .find(|e| e.id == id)
-        .unwrap_or_else(|| panic!("未登记的网页入口 id：{id}（白名单见 WEB_ENTRIES）"))
+        .ok_or_else(|| format!("未登记的网页入口 id：{id}"))
 }
 
-/// 打开摸鱼网页窗口：该 label 的窗口已存在则 show + set_focus 复用，
+/// 打开摸鱼网页窗口：该 label 的窗口已存在则取消最小化并聚焦复用，
 /// 不存在则按白名单创建（1200×800 居中、常规标题栏、不置顶）。
+/// 拦截 target="_blank" 与 window.open，改为当前窗口直接跳转，避免新标签页点击无反应。
 /// Cookie 留在应用自己的 WebView profile 里，登录一次下次免登。
 /// 关闭走系统默认销毁，不进「关闭转隐藏」（lib.rs 只拦 MAIN/MINI/REST）。
-pub fn open_web_entry(app: &AppHandle, id: &str) -> tauri::Result<()> {
-    let entry = find_web_entry(id);
+pub fn open_web_entry(app: &AppHandle, id: &str) -> Result<(), String> {
+    let entry = find_web_entry(id)?;
     if let Some(win) = app.get_webview_window(entry.label) {
-        win.show()?;
-        win.set_focus()?;
+        let _ = win.unminimize();
+        win.show().map_err(|e| e.to_string())?;
+        win.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    WebviewWindowBuilder::new(
-        app,
-        entry.label,
-        WebviewUrl::External(entry.url.parse().expect("WEB_ENTRIES 里的 URL 必须全部合法")),
-    )
-    .title(entry.title)
-    .inner_size(WEB_W, WEB_H)
-    .center()
-    .build()?;
+    let parsed_url: tauri::Url = entry
+        .url
+        .parse()
+        .map_err(|e| format!("入口 URL 无法解析: {e}"))?;
+    let app_handle = app.clone();
+    let label = entry.label;
+
+    WebviewWindowBuilder::new(app, entry.label, WebviewUrl::External(parsed_url))
+        .title(entry.title)
+        .inner_size(WEB_W, WEB_H)
+        .center()
+        .user_agent(DESKTOP_USER_AGENT)
+        .initialization_script(WEB_NAV_INIT_SCRIPT)
+        .on_new_window(move |url, _features| {
+            // 仅接管 http/https 新窗口请求并在当前摸鱼窗内导航，防止小红书/微信读书新页链接失效
+            if matches!(url.scheme(), "http" | "https") {
+                if let Some(win) = app_handle.get_webview_window(label) {
+                    let _ = win.navigate(url);
+                }
+            }
+            NewWindowResponse::Deny
+        })
+        .build()
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -363,12 +485,12 @@ mod tests {
 
     #[test]
     fn web_entries_登记了微信读书和小红书() {
-        let weread = find_web_entry("weread");
+        let weread = find_web_entry("weread").expect("应登记 weread");
         assert_eq!(weread.label, "web-weread");
         assert_eq!(weread.title, "微信读书");
         assert_eq!(weread.url, "https://weread.qq.com/");
 
-        let xhs = find_web_entry("xhs");
+        let xhs = find_web_entry("xhs").expect("应登记 xhs");
         assert_eq!(xhs.label, "web-xhs");
         assert_eq!(xhs.title, "小红书");
         assert_eq!(xhs.url, "https://www.xiaohongshu.com/");
@@ -384,8 +506,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "未登记的网页入口")]
-    fn web_entries_白名单外的_id_直接崩溃() {
-        find_web_entry("任意站点");
+    fn web_entries_白名单外的_id_返回错误() {
+        let err = find_web_entry("任意站点").unwrap_err();
+        assert!(err.contains("未登记的网页入口"));
     }
 }

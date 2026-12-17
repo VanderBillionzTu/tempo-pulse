@@ -1,11 +1,11 @@
-/** 摸鱼小游戏：类型与常量。逻辑分辨率 480×270，瓦片基准 18px。 */
+/** 摸鱼小游戏：类型与常量。逻辑分辨率 480×270，瓦片基准 16px（16-bit 原生像素比例）。 */
 
 /** 逻辑画布宽（16:9，整数倍放大到 960×540） */
 export const VIEW_W = 480;
-/** 逻辑画布高：270 = 15 瓦片 */
+/** 逻辑画布高 */
 export const VIEW_H = 270;
-/** Kenney Pixel Platformer 瓦片边长 */
-export const TILE = 18;
+/** Warped City 16-bit 瓦片边长 */
+export const TILE = 16;
 /** 更新频率（fixed timestep） */
 export const FPS = 60;
 export const STEP_MS = 1000 / FPS;
@@ -15,9 +15,9 @@ export const MAX_FRAME_MS = 100;
 /** 面朝方向：1 朝右，-1 朝左 */
 export type Facing = 1 | -1;
 
-/** 机枪角度档（度数，面朝半平面内；正数向上，y 轴向下为正所以发射时取负） */
+/** 机枪 5 个角度档（度数，面朝半平面内；正数向上） */
 export const AIM_ANGLES = [-90, -45, 0, 45, 90] as const;
-/** AIM_ANGLES 里平射（0°）的下标，开局默认 */
+/** 平射（0°）下标 */
 export const AIM_DEFAULT_IDX = 2;
 
 /** 敌人四类入场模式 */
@@ -28,8 +28,10 @@ export interface Platform {
   x: number;
   /** 顶面 y */
   y: number;
-  /** 瓦片数 */
+  /** 瓦片列数 */
   cols: number;
+  /** 建筑立面与屋顶霓虹装饰种子 */
+  styleSeed: number;
   active: boolean;
 }
 
@@ -49,12 +51,31 @@ export interface Enemy {
   vx: number;
   vy: number;
   hp: number;
-  /** 存活帧数（驱动动画与正弦相位） */
+  /** 存活帧数（驱动多帧动画与飞行正弦相位） */
   t: number;
-  /** flyer 的正弦基准高度 */
+  /** 受击闪白剩余帧 */
+  flash: number;
+  /** flyer 正弦基准高度 */
   baseY: number;
-  /** crawler 绑定的平台（贴着顶面走） */
+  /** crawler 绑定的屋顶平台 */
   plat: Platform | null;
+  active: boolean;
+}
+
+/** 左侧后方突袭敌人的提前预警标记 */
+export interface WarningMark {
+  y: number;
+  timer: number;
+  active: boolean;
+}
+
+/** 多帧像素特效（爆炸 / 子弹命中波纹） */
+export interface VfxAnim {
+  kind: "explosion" | "hit";
+  x: number;
+  y: number;
+  frame: number;
+  tick: number;
   active: boolean;
 }
 
@@ -70,16 +91,29 @@ export interface Particle {
   active: boolean;
 }
 
-/** 前景装饰（天线 / 广告牌剪影，不参与碰撞） */
-export interface Deco {
-  kind: "antenna" | "billboard";
-  x: number;
-  active: boolean;
-}
+import type { GameAppearance } from "./themes";
 
 export type GamePhase = "playing" | "paused" | "gameover";
 
-/** 窗口层与游戏逻辑层的全部接口约定：start(canvas) / destroy() 之外不外漏 */
+/** 传给外层 Vue 高清 DOM HUD / 弹窗的只读快照 */
+export interface GameHudState {
+  phase: GamePhase;
+  score: number;
+  best: number;
+  isNewBest: boolean;
+  hp: number;
+  aimIdx: number;
+  facing: Facing;
+  muted: boolean;
+}
+
+/** 窗口层与游戏逻辑层的接口约定 */
 export interface GameHandle {
+  pause(): void;
+  resume(): void;
+  restart(): void;
+  toggleMute(): void;
+  setAppearance(appearance: GameAppearance): void;
+  getAppearance(): GameAppearance;
   destroy(): void;
 }

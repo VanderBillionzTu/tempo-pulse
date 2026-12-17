@@ -114,6 +114,8 @@ pub fn run() {
             commands::open_config_dir,
             commands::open_web_entry,
             commands::toggle_game,
+            commands::set_game_window_mode,
+            commands::set_game_always_on_top,
             commands::open_game_dir,
             commands::get_game_assets,
             commands::skip_current_block,

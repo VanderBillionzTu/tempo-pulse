@@ -86,16 +86,29 @@ pub fn show_main_window(app: AppHandle) {
 /// duration_ms / amplitude 由调用方传入（第一版固定档 600ms / 6px 在播放器侧决定）；
 /// 命令在震动完全结束并复位后才返回，保证多个特效依次播放。
 #[tauri::command]
-pub async fn shake_main_window(app: AppHandle, duration_ms: u64, amplitude: f64) {
+pub async fn shake_main_window(
+    app: AppHandle,
+    duration_ms: u64,
+    amplitude: f64,
+) -> Result<(), String> {
+    if duration_ms == 0 || !amplitude.is_finite() || amplitude <= 0.0 {
+        return Ok(());
+    }
     let win = app
         .get_webview_window(windows::MAIN)
-        .expect("主窗不存在");
-    let origin = win.outer_position().expect("读取主窗位置失败");
+        .ok_or_else(|| "主窗不存在".to_string())?;
+    // 全屏状态下位移窗口无意义，直接跳过
+    if win.is_fullscreen().unwrap_or(false) {
+        return Ok(());
+    }
+    let origin = win
+        .outer_position()
+        .map_err(|e| format!("读取主窗位置失败: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
         windows::shake_main(&win, origin, duration_ms, amplitude);
     })
     .await
-    .expect("震动线程异常退出");
+    .map_err(|e| format!("震动线程异常退出: {e}"))
 }
 
 /// 打开配置目录（用户可手动修正法定节假日/调休数据）
@@ -114,14 +127,30 @@ pub fn open_config_dir(app: AppHandle) -> Result<(), String> {
 /// 远程窗口不进 capabilities，零 Tauri IPC 权限。
 #[tauri::command]
 pub fn open_web_entry(app: AppHandle, id: String) -> Result<(), String> {
-    windows::open_web_entry(&app, &id).map_err(|e| e.to_string())
+    windows::open_web_entry(&app, &id)
 }
 
-/// 打开摸鱼小游戏窗口（摸鱼突击）：已开则聚焦复用，不存在则创建。
-/// 关闭即销毁，不进「关闭转隐藏」。
+/// 打开摸鱼小游戏窗口（摸鱼突击）：支持迷你小窗（288×186）与标准大窗（960×576）。
+/// 已开则同步模式并聚焦复用，关闭即销毁，不进「关闭转隐藏」。
 #[tauri::command]
-pub fn toggle_game(app: AppHandle) -> Result<(), String> {
-    windows::open_game(&app).map_err(|e| e.to_string())
+pub fn toggle_game(app: AppHandle, mini: Option<bool>) -> Result<(), String> {
+    windows::open_game(&app, mini.unwrap_or(true)).map_err(|e| e.to_string())
+}
+
+/// 局内切换游戏窗口尺寸（迷你小窗 ↔ 标准大窗），不丢当前局进度
+#[tauri::command]
+pub fn set_game_window_mode(
+    app: AppHandle,
+    mini: bool,
+    pin_on_mini: Option<bool>,
+) -> Result<(), String> {
+    windows::set_game_window_mode(&app, mini, pin_on_mini.unwrap_or(true))
+}
+
+/// 切换游戏窗口置顶状态
+#[tauri::command]
+pub fn set_game_always_on_top(app: AppHandle, on_top: bool) -> Result<(), String> {
+    windows::set_game_always_on_top(&app, on_top)
 }
 
 /// 游戏资源目录（应用数据目录 game/：BGM 与主角替换图都放这里）
@@ -145,12 +174,16 @@ pub fn open_game_dir(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// 探测游戏用户资源：BGM（bgm.mp3/bgm.wav 取先存在的）与主角各状态图的绝对路径，
-/// 没有的返回 null，前端 convertFileSrc 后加载。约定文件名集中在这里和 src/game/assets.ts。
+/// 探测游戏用户资源：BGM（bgm.mp3/bgm.m4a/bgm.wav）、自定义背景（bg.png/jpg/webp）
+/// 与主角各状态图的绝对路径，没有的返回 null，前端 convertFileSrc 后加载并按需像素化。
 #[tauri::command]
 pub fn get_game_assets(app: AppHandle) -> Result<serde_json::Value, String> {
     let dir = game_dir(&app)?;
-    let bgm = ["bgm.mp3", "bgm.wav"].iter().find_map(|f| {
+    let bgm = ["bgm.mp3", "bgm.m4a", "bgm.wav"].iter().find_map(|f| {
+        let p = dir.join(f);
+        p.is_file().then(|| p.to_string_lossy().into_owned())
+    });
+    let bg = ["bg.png", "bg.jpg", "bg.jpeg", "bg.webp"].iter().find_map(|f| {
         let p = dir.join(f);
         p.is_file().then(|| p.to_string_lossy().into_owned())
     });
@@ -167,21 +200,30 @@ pub fn get_game_assets(app: AppHandle) -> Result<serde_json::Value, String> {
             (s.to_string(), v)
         })
         .collect();
-    Ok(serde_json::json!({ "bgm": bgm, "hero": hero }))
+    Ok(serde_json::json!({ "bgm": bgm, "bg": bg, "hero": hero }))
 }
 
 /// 开始 / 停止节奏总开关：停止时引擎不计时。
 /// 重新开始会重置切换记忆，当前块按「新进入」处理（在休息块内则立即弹休息屏）。
 pub fn do_set_running(app: &AppHandle, running: bool) {
+    let today = Local::now().date_naive();
     {
         let st = app.state::<AppState>();
-        {
+        let (mode, pomo_cfg) = {
             let mut cfg = st.config.write().unwrap();
             cfg.settings.running = running;
             let _ = model::save(&st.config_path, &cfg);
-        }
+            (cfg.settings.mode, cfg.settings.pomodoro.clone())
+        };
         let mut g = st.engine.write().unwrap();
         g.reset();
+        if mode == TimerMode::Pomodoro {
+            g.pomodoro.ensure_initialized(&pomo_cfg, today);
+            if running {
+                g.pomodoro.paused = false;
+                g.pomodoro.waiting_next = false;
+            }
+        }
     }
     if !running {
         windows::hide_rest(app);
@@ -195,24 +237,171 @@ pub fn set_running(app: AppHandle, running: bool) {
     do_set_running(&app, running);
 }
 
-/// 跳过当前时间块：本块静默（视作空闲），下一块照常。
-/// 托盘菜单与命令共用。
-pub fn do_skip(app: &AppHandle) {
-    let snap = engine::current_snapshot(app);
-    let Some(block_id) = snap.block_id.clone() else {
-        return;
-    };
+/// 切换顶层计时模式（时间表 / 番茄钟完全平级）：安全收起休息屏并重置切换记忆
+#[tauri::command]
+pub fn set_timer_mode(app: AppHandle, mode: TimerMode) -> Result<(), String> {
+    let today = Local::now().date_naive();
+    {
+        let st = app.state::<AppState>();
+        let pomo_cfg = {
+            let mut cfg = st.config.write().unwrap();
+            cfg.settings.mode = mode;
+            model::save(&st.config_path, &cfg)?;
+            cfg.settings.pomodoro.clone()
+        };
+        let mut g = st.engine.write().unwrap();
+        g.reset();
+        if mode == TimerMode::Pomodoro {
+            g.pomodoro.ensure_initialized(&pomo_cfg, today);
+        }
+    }
+    windows::hide_rest(&app);
+    let _ = app.emit(crate::EV_REST_DISMISSED, ());
+    broadcast_config(&app);
+    Ok(())
+}
+
+/// 保存番茄钟可配置参数（各阶段时长、长休间隔、绑定状态、是否自动进入下一段）
+#[tauri::command]
+pub fn save_pomodoro_settings(app: AppHandle, pomodoro: PomodoroSettings) -> Result<(), String> {
+    if pomodoro.focus_mins == 0 || pomodoro.focus_mins > 180 {
+        return Err("专注时长需在 1 ~ 180 分钟之间".into());
+    }
+    if pomodoro.short_break_mins == 0 || pomodoro.short_break_mins > 60 {
+        return Err("短休息时长需在 1 ~ 60 分钟之间".into());
+    }
+    if pomodoro.long_break_mins == 0 || pomodoro.long_break_mins > 120 {
+        return Err("长休息时长需在 1 ~ 120 分钟之间".into());
+    }
+    if pomodoro.long_break_interval == 0 || pomodoro.long_break_interval > 12 {
+        return Err("长休息间隔轮数需在 1 ~ 12 轮之间".into());
+    }
+    let today = Local::now().date_naive();
+    {
+        let st = app.state::<AppState>();
+        let running = {
+            let mut cfg = st.config.write().unwrap();
+            cfg.settings.pomodoro = pomodoro.clone();
+            model::save(&st.config_path, &cfg)?;
+            cfg.settings.running
+        };
+        let mut g = st.engine.write().unwrap();
+        g.pomodoro.sync_config(&pomodoro, running, today);
+    }
+    broadcast_config(&app);
+    Ok(())
+}
+
+/// 番茄钟控制动作：start / pause / resume / next / skip / reset / reset_all
+#[tauri::command]
+pub fn pomodoro_action(app: AppHandle, action: String) -> Result<(), String> {
+    let today = Local::now().date_naive();
+    let mut need_broadcast_config = false;
+    let mut hide_rest_now = false;
+    {
+        let st = app.state::<AppState>();
+        let (pomo_cfg, mut running) = {
+            let cfg = st.config.read().unwrap();
+            (cfg.settings.pomodoro.clone(), cfg.settings.running)
+        };
+        let mut g = st.engine.write().unwrap();
+        g.pomodoro.ensure_initialized(&pomo_cfg, today);
+
+        match action.as_str() {
+            "start" | "resume" | "next" => {
+                if action == "next" {
+                    g.pomodoro.start_next(&pomo_cfg, today);
+                } else {
+                    g.pomodoro.paused = false;
+                    g.pomodoro.waiting_next = false;
+                }
+                if !running {
+                    drop(g);
+                    let mut cfg = st.config.write().unwrap();
+                    cfg.settings.mode = TimerMode::Pomodoro;
+                    cfg.settings.running = true;
+                    model::save(&st.config_path, &cfg)?;
+                    running = true;
+                    need_broadcast_config = true;
+                }
+            }
+            "pause" => {
+                g.pomodoro.paused = true;
+            }
+            "skip" => {
+                g.pomodoro.skip_phase(&pomo_cfg, today);
+                hide_rest_now = true;
+            }
+            "reset" => {
+                g.pomodoro.reset_current(&pomo_cfg, today);
+                hide_rest_now = true;
+            }
+            "reset_all" => {
+                g.pomodoro.reset_all(&pomo_cfg, today);
+                hide_rest_now = true;
+            }
+            other => return Err(format!("不支持的番茄钟动作：{other}")),
+        }
+        let _ = running;
+    }
+
+    if hide_rest_now {
+        windows::hide_rest(&app);
+        let _ = app.emit(crate::EV_REST_DISMISSED, ());
+    }
+    if need_broadcast_config {
+        broadcast_config(&app);
+    } else {
+        let fresh = engine::current_snapshot(&app);
+        engine::emit_tick(&app, &fresh);
+        crate::tray::update(&app, fresh.state.as_ref());
+    }
+    Ok(())
+}
+
+/// 更新番茄钟当前专注任务备注（复用 blockNote 展示在顶栏、迷你窗和休息屏）
+#[tauri::command]
+pub fn set_pomodoro_note(app: AppHandle, note: Option<String>) {
     {
         let st = app.state::<AppState>();
         let mut g = st.engine.write().unwrap();
-        g.skipped = Some(Skipped { block_id, date: Local::now().date_naive() });
-        g.rest_dismissed_block = None;
+        let cleaned = note.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        });
+        g.pomodoro.note = cleaned;
     }
+    let fresh = engine::current_snapshot(&app);
+    engine::emit_tick(&app, &fresh);
+}
+
+/// 跳过当前时间块（时间表模式）或跳过当前番茄阶段（番茄钟模式）。
+/// 托盘菜单与命令共用。
+pub fn do_skip(app: &AppHandle) {
+    let snap = engine::current_snapshot(app);
     let was_rest = snap
         .state
         .as_ref()
         .map(|s| s.kind == StateKind::Rest)
         .unwrap_or(false);
+
+    if snap.mode == TimerMode::Pomodoro {
+        let today = Local::now().date_naive();
+        let st = app.state::<AppState>();
+        let pomo_cfg = st.config.read().unwrap().settings.pomodoro.clone();
+        let mut g = st.engine.write().unwrap();
+        g.pomodoro.skip_phase(&pomo_cfg, today);
+        g.rest_dismissed_block = None;
+    } else {
+        let Some(block_id) = snap.block_id.clone() else {
+            return;
+        };
+        let st = app.state::<AppState>();
+        let mut g = st.engine.write().unwrap();
+        g.skipped = Some(Skipped { block_id, date: Local::now().date_naive() });
+        g.rest_dismissed_block = None;
+    }
+
     if was_rest {
         windows::hide_rest(app);
         let _ = app.emit(crate::EV_REST_DISMISSED, ());
