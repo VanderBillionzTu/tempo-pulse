@@ -1,41 +1,45 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, useTemplateRef } from "vue";
 import type { PulseState } from "../../lib/types";
 
 /**
- * 结算特效：以状态色 / emoji 生成的卡片从顶部撒落、重力弹跳、渐次淡出
- * （蜘蛛纸牌 Win 结算的观感）。约 3 秒自动结束，点击任意处提前结束。
+ * 结算特效：仿经典 Windows 蜘蛛纸牌胜利画面。
+ * 竖版卡片从顶部多组发牌位抛射而出，重力弹跳并在离屏画布累积残影拖尾，
+ * 约 3.2 秒后整体淡出结束；点击任意位置或按 Esc 可提前结束。
  */
 const props = defineProps<{ state: PulseState }>();
 const emit = defineEmits<{ done: [] }>();
 
-/** 总时长 / 卡片持续撒落的窗口（毫秒） */
-const DURATION_MS = 3000;
-const SPAWN_WINDOW_MS = 1300;
-const SPAWN_INTERVAL_MS = 80;
-const SPAWN_BATCH = 3;
-/** 重力加速度 px/s²、触底反弹阻尼、整体淡出时长 */
-const GRAVITY = 1800;
-const BOUNCE_DAMPING = 0.55;
-const FADE_MS = 900;
+const DURATION_MS = 3200;
+const SPAWN_WINDOW_MS = 2100;
+const SPAWN_INTERVAL_MS = 140;
+const FADE_MS = 700;
+const GRAVITY = 2100;
+const BOUNCE_DAMPING = 0.78;
+const CARD_W = 58;
+const CARD_H = 80;
+const CARD_RADIUS = 7;
+const MAX_ACTIVE_CARDS = 12;
 
-const canvasEl = ref<HTMLCanvasElement | null>(null);
-
-interface Card {
+interface FlyingCard {
   x: number;
   y: number;
   vx: number;
   vy: number;
-  size: number;
-  rot: number;
-  vr: number;
+  accent: string;
+  symbol: string;
 }
 
-const cards: Card[] = [];
+const canvasEl = useTemplateRef<HTMLCanvasElement>("canvasEl");
+/** 离屏累积画布：每帧叠加新位置卡片而不清屏，保留经典纸牌弹跳拖影 */
+let trailCanvas: HTMLCanvasElement | null = null;
+let trailCtx: CanvasRenderingContext2D | null = null;
+let activeCards: FlyingCard[] = [];
 let rafId = 0;
 let startMs = 0;
 let lastFrameMs = 0;
 let lastSpawnMs = 0;
+let deckIndex = 0;
 let ended = false;
 
 function finish() {
@@ -45,31 +49,31 @@ function finish() {
   emit("done");
 }
 
-/** 画布物理尺寸跟随窗口与 devicePixelRatio，绘制保持 CSS 像素坐标 */
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === "Escape") finish();
+}
+
 function resize() {
   const canvas = canvasEl.value;
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(canvas.clientWidth * dpr);
-  canvas.height = Math.round(canvas.clientHeight * dpr);
-}
+  const pw = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const ph = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  canvas.width = pw;
+  canvas.height = ph;
 
-function spawnCards(w: number) {
-  for (let i = 0; i < SPAWN_BATCH; i++) {
-    const size = 34 + Math.random() * 22;
-    cards.push({
-      x: size + Math.random() * Math.max(w - size * 2, 1),
-      y: -size,
-      vx: (Math.random() - 0.5) * 300,
-      vy: 50 + Math.random() * 120,
-      size,
-      rot: (Math.random() - 0.5) * 0.6,
-      vr: (Math.random() - 0.5) * 4,
-    });
+  // 保留已有拖影并在尺寸变化时重建离屏画布
+  const nextTrail = document.createElement("canvas");
+  nextTrail.width = pw;
+  nextTrail.height = ph;
+  const nextCtx = nextTrail.getContext("2d");
+  if (nextCtx && trailCanvas) {
+    nextCtx.drawImage(trailCanvas, 0, 0, pw, ph);
   }
+  trailCanvas = nextTrail;
+  trailCtx = nextCtx;
 }
 
-/** 圆角卡片路径（arcTo 全平台可用，不依赖较新的 ctx.roundRect） */
 function cardPath(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -87,70 +91,125 @@ function cardPath(
   ctx.closePath();
 }
 
+/** 绘制单张纸牌（牌面浅色 + 状态色边框与角标 + 中央大图标） */
+function stampCard(ctx: CanvasRenderingContext2D, card: FlyingCard) {
+  const left = card.x - CARD_W / 2;
+  const top = card.y - CARD_H / 2;
+
+  ctx.save();
+  // 牌面底色与边框
+  cardPath(ctx, left, top, CARD_W, CARD_H, CARD_RADIUS);
+  ctx.fillStyle = "#fbf1c7";
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = card.accent;
+  ctx.stroke();
+
+  // 内侧装饰框线，增强叠加拖影时的层次感
+  cardPath(ctx, left + 4, top + 4, CARD_W - 8, CARD_H - 8, CARD_RADIUS - 3);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(40, 40, 40, 0.22)";
+  ctx.stroke();
+
+  // 左上与右下状态色角标
+  ctx.fillStyle = card.accent;
+  ctx.font = 'bold 10px system-ui, -apple-system, sans-serif';
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(card.symbol, left + 7, top + 6);
+
+  ctx.textAlign = "right";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(card.symbol, left + CARD_W - 7, top + CARD_H - 6);
+
+  // 中央主图标
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = '26px "Apple Color Emoji", "Segoe UI Emoji", system-ui, sans-serif';
+  ctx.fillText(card.symbol, card.x, card.y + 1);
+  ctx.restore();
+}
+
+/** 从顶部 5 组发牌堆依次弹出一张纸牌 */
+function spawnDeckCard(w: number) {
+  if (activeCards.length >= MAX_ACTIVE_CARDS) return;
+  const cols = 5;
+  const slot = deckIndex % cols;
+  deckIndex++;
+  const margin = Math.max(CARD_W, w * 0.1);
+  const span = Math.max(1, w - margin * 2);
+  const startX = margin + (slot / (cols - 1)) * span;
+  const dir = slot < cols / 2 ? 1 : slot > cols / 2 ? -1 : deckIndex % 2 === 0 ? 1 : -1;
+  const speedX = (220 + Math.random() * 240) * dir;
+  const symbol = props.state.emoji?.trim() || props.state.label.slice(0, 1) || "★";
+
+  activeCards.push({
+    x: startX,
+    y: CARD_H * 0.55 + 12,
+    vx: speedX,
+    vy: -(180 + Math.random() * 240),
+    accent: props.state.color || "#fe8019",
+    symbol,
+  });
+}
+
 function frame(now: number) {
   if (ended) return;
   const canvas = canvasEl.value;
   const ctx = canvas?.getContext("2d");
-  if (!canvas || !ctx) return;
+  if (!canvas || !ctx || !trailCanvas || !trailCtx) return;
 
   const w = canvas.clientWidth;
   const h = canvas.clientHeight;
-  const t = now - startMs;
-  // 增量钳制：后台标签页回来时不跳帧
-  const dt = Math.min((now - lastFrameMs) / 1000, 0.05);
+  const elapsed = now - startMs;
+  const dt = Math.min((now - lastFrameMs) / 1000, 0.04);
   lastFrameMs = now;
 
-  if (t < SPAWN_WINDOW_MS && now - lastSpawnMs >= SPAWN_INTERVAL_MS) {
+  if (elapsed < SPAWN_WINDOW_MS && now - lastSpawnMs >= SPAWN_INTERVAL_MS) {
     lastSpawnMs = now;
-    spawnCards(w);
+    spawnDeckCard(w);
   }
 
-  for (const c of cards) {
-    c.vy += GRAVITY * dt;
-    c.x += c.vx * dt;
-    c.y += c.vy * dt;
-    c.rot += c.vr * dt;
-    // 触底弹跳（阻尼衰减）；反弹速度过小则贴地滚停
-    if (c.y + c.size > h) {
-      c.y = h - c.size;
-      if (Math.abs(c.vy) > 60) {
-        c.vy = -c.vy * BOUNCE_DAMPING;
-        c.vx *= 0.92;
-        c.vr *= 0.7;
-      } else {
-        c.vy = 0;
-        c.vx *= 0.8;
-        c.vr = 0;
+  const dpr = window.devicePixelRatio || 1;
+  trailCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // 把每一帧按子步推进，确保高速弹跳时的拖影连贯不跳格
+  const subSteps = 2;
+  const stepDt = dt / subSteps;
+  const floorY = h - CARD_H / 2;
+
+  for (let s = 0; s < subSteps; s++) {
+    for (const c of activeCards) {
+      c.vy += GRAVITY * stepDt;
+      c.x += c.vx * stepDt;
+      c.y += c.vy * stepDt;
+      if (c.y >= floorY) {
+        c.y = floorY;
+        c.vy = -Math.abs(c.vy) * BOUNCE_DAMPING;
+        if (Math.abs(c.vy) < 90) {
+          c.vy = -140;
+        }
       }
+      stampCard(trailCtx, c);
     }
   }
 
-  const fadeStart = DURATION_MS - FADE_MS;
-  const alpha = t <= fadeStart ? 1 : Math.max(1 - (t - fadeStart) / FADE_MS, 0);
+  // 飞出左右边界的卡片移出活跃列表，拖影留在离屏画布上
+  activeCards = activeCards.filter(
+    (c) => c.x > -CARD_W && c.x < w + CARD_W,
+  );
 
-  const dpr = window.devicePixelRatio || 1;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
+  const fadeStart = DURATION_MS - FADE_MS;
+  const alpha =
+    elapsed <= fadeStart ? 1 : Math.max(1 - (elapsed - fadeStart) / FADE_MS, 0);
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.globalAlpha = alpha;
-  for (const c of cards) {
-    ctx.save();
-    ctx.translate(c.x, c.y);
-    ctx.rotate(c.rot);
-    ctx.fillStyle = props.state.color;
-    ctx.strokeStyle = "rgba(0, 0, 0, 0.35)";
-    ctx.lineWidth = 1;
-    cardPath(ctx, -c.size / 2, -c.size / 2, c.size, c.size, c.size * 0.18);
-    ctx.fill();
-    ctx.stroke();
-    ctx.font = `${Math.round(c.size * 0.5)}px "Apple Color Emoji", "Segoe UI Emoji", sans-serif`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(props.state.emoji ?? "✨", 0, c.size * 0.04);
-    ctx.restore();
-  }
+  ctx.drawImage(trailCanvas, 0, 0);
   ctx.globalAlpha = 1;
 
-  if (t >= DURATION_MS) {
+  if (elapsed >= DURATION_MS) {
     finish();
     return;
   }
@@ -160,9 +219,14 @@ function frame(now: number) {
 onMounted(() => {
   resize();
   window.addEventListener("resize", resize);
+  window.addEventListener("keydown", onKeyDown);
   startMs = performance.now();
   lastFrameMs = startMs;
-  lastSpawnMs = startMs - SPAWN_INTERVAL_MS; // 首帧立即撒落第一批
+  lastSpawnMs = startMs - SPAWN_INTERVAL_MS;
+  // 开场先发出两张卡片，视觉反馈立刻跟上
+  const w = canvasEl.value?.clientWidth ?? 980;
+  spawnDeckCard(w);
+  spawnDeckCard(w);
   rafId = requestAnimationFrame(frame);
 });
 
@@ -170,12 +234,15 @@ onBeforeUnmount(() => {
   ended = true;
   cancelAnimationFrame(rafId);
   window.removeEventListener("resize", resize);
+  window.removeEventListener("keydown", onKeyDown);
+  trailCanvas = null;
+  trailCtx = null;
 });
 </script>
 
 <template>
-  <!-- 特效层容器是 pointer-events:none，这里显式恢复以接收点击（提前结束） -->
-  <div class="finale" @click="finish">
+  <!-- 特效层容器是 pointer-events:none，这里恢复点击以便随时关闭 -->
+  <div class="finale" title="点击或按 Esc 提前结束" @click="finish">
     <canvas ref="canvasEl" class="finale-canvas"></canvas>
   </div>
 </template>

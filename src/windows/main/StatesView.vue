@@ -1,61 +1,87 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
-import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { computed, ref, shallowRef, watch } from "vue";
 import { useConfigStore } from "../../stores/config";
 import type { PulseState, StateEffectType, StateKind } from "../../lib/types";
 import { EFFECT_ENTRIES } from "../../lib/effects";
+import {
+  SLACK_WEB_ENTRIES,
+  openGameResourceDir,
+  openSlackGame,
+  openWebEntryInApp,
+  openWebEntryInBrowser,
+} from "../../lib/slackEntries";
 
 const config = useConfigStore();
-/** 预览请求上抛给 App.vue 统一编排（主窗带到眼前 + 特效层都在那层） */
 const emit = defineEmits<{ preview: [state: PulseState] }>();
-
-/** 摸鱼网页入口：id 与 Rust 侧 windows::WEB_ENTRIES 白名单一一对应 */
-const WEB_ENTRIES = [
-  { id: "weread", label: "微信读书", url: "https://weread.qq.com/" },
-  { id: "xhs", label: "小红书", url: "https://www.xiaohongshu.com/" },
-] as const;
-
-function openWebEntryInApp(id: string) {
-  invoke("open_web_entry", { id });
-}
-
-function openWebEntryInBrowser(url: string) {
-  openUrl(url);
-}
 
 const KINDS: { value: StateKind; label: string; hint: string; reaction: string }[] = [
   { value: "focus", label: "认真", hint: "进入时提醒", reaction: "结束前 5 分钟收尾预告" },
-  { value: "slack", label: "摸鱼", hint: "轻松段", reaction: "结束前 2 分钟收敛预告 · ⌘⇧H 一键掩护" },
+  { value: "slack", label: "摸鱼", hint: "轻松段", reaction: "结束前 2 分钟预告 · 顶栏露出摸鱼工具 · ⌘⇧H 掩护" },
   { value: "rest", label: "休息", hint: "主动安排的休息", reaction: "弹出休息屏（全屏/小窗）" },
   {
     value: "custom",
     label: "自定义",
     hint: "自由安排的时段",
-    reaction: "切换通知 + 可配置特效（震动/结算画面）",
+    reaction: "切换通知 + 可配置加强特效（震动/蜘蛛纸牌结算）",
   },
 ];
 
+const KIND_MAP = new Map(KINDS.map((k) => [k.value, k]));
+
 const working = ref<PulseState[]>([]);
-const saveError = ref("");
+const saveError = shallowRef("");
+const slackError = shallowRef("");
+
+function normalizeStateForForm(raw: PulseState): PulseState {
+  if (raw.kind !== "custom") return raw;
+  return {
+    ...raw,
+    effectsEnabled: raw.effectsEnabled ?? true,
+    effects: raw.effects ? [...raw.effects] : [],
+  };
+}
+
+/** 比较表单与服务端状态：非 custom 状态忽略可能残留的特效键，避免误判未保存 */
+function serializeForCompare(list: PulseState[]): string {
+  return JSON.stringify(
+    list.map((s) => {
+      if (s.kind === "custom") {
+        return {
+          id: s.id,
+          label: s.label,
+          emoji: s.emoji,
+          color: s.color,
+          kind: s.kind,
+          effectsEnabled: s.effectsEnabled ?? true,
+          effects: s.effects ?? [],
+        };
+      }
+      return {
+        id: s.id,
+        label: s.label,
+        emoji: s.emoji,
+        color: s.color,
+        kind: s.kind,
+      };
+    }),
+  );
+}
 
 const dirty = computed(
   () =>
-    JSON.stringify(working.value) !== JSON.stringify(config.states) &&
+    serializeForCompare(working.value) !== serializeForCompare(config.states) &&
     working.value.length > 0,
 );
 
 function resetFromConfig() {
   if (dirty.value) return;
-  working.value = JSON.parse(JSON.stringify(config.states));
+  working.value = config.states.map((s) =>
+    normalizeStateForForm(JSON.parse(JSON.stringify(s))),
+  );
 }
-watch(
-  () => config.states,
-  resetFromConfig,
-  { immediate: true },
-);
 
-// 被时间块引用的状态不可删除
+watch(() => config.states, resetFromConfig, { immediate: true });
+
 const referencedIds = computed(() => {
   const set = new Set<string>();
   for (const s of config.schedules) {
@@ -80,12 +106,29 @@ function removeState(id: string) {
   working.value = working.value.filter((s) => s.id !== id);
 }
 
+/** 从其他类型切为 custom 时显式补齐特效默认值，避免总开关出现 undefined 状态错位 */
+function handleKindChange(s: PulseState) {
+  if (s.kind === "custom") {
+    if (s.effectsEnabled === undefined) s.effectsEnabled = true;
+    if (s.effects === undefined) s.effects = [];
+  }
+}
+
 function toggleEffect(s: PulseState, key: StateEffectType) {
-  const list = s.effects ?? [];
+  const list = s.effects ? [...s.effects] : [];
   const i = list.indexOf(key);
   if (i >= 0) list.splice(i, 1);
   else list.push(key);
   s.effects = list;
+}
+
+async function runSlackAction(action: () => Promise<void>) {
+  slackError.value = "";
+  try {
+    await action();
+  } catch (e) {
+    slackError.value = String(e);
+  }
 }
 
 async function save() {
@@ -108,7 +151,15 @@ async function save() {
     return;
   }
   try {
-    await config.saveStates(JSON.parse(JSON.stringify(working.value)));
+    const payload = working.value.map((s) => {
+      const cloned: PulseState = JSON.parse(JSON.stringify(s));
+      if (cloned.kind === "custom") {
+        cloned.effectsEnabled = cloned.effectsEnabled ?? true;
+        cloned.effects = cloned.effects ?? [];
+      }
+      return cloned;
+    });
+    await config.saveStates(payload);
   } catch (e) {
     saveError.value = String(e);
   }
@@ -117,34 +168,83 @@ async function save() {
 
 <template>
   <div class="space-y-4 pb-4">
-    <!-- 状态类型说明 -->
+    <!-- 摸鱼工具：默认 980px 主窗下三列等宽并排，随时可点开 -->
     <section class="rounded-2xl border border-line bg-surface p-5">
-      <h3 class="text-sm font-medium text-secondary">状态类型与反应</h3>
-      <p class="mt-0.5 text-xs text-tertiary">
-        状态不只换个颜色——每种类型有自己的「反应」。预告提醒可在设置中关闭。
-      </p>
-      <div class="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <h3 class="text-sm font-medium text-secondary">摸鱼工具</h3>
+          <p class="mt-0.5 text-xs text-tertiary">
+            独立窗口随时打开，⌘⇧H 一键隐藏全部摸鱼窗口；进入摸鱼时段时顶栏也会直接显示入口
+          </p>
+        </div>
+        <span v-if="slackError" class="text-xs text-danger">{{ slackError }}</span>
+      </div>
+
+      <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div
-          v-for="k in KINDS"
-          :key="k.value"
-          class="rounded-xl border border-line bg-base-deep/30 px-3 py-2.5"
+          v-for="w in SLACK_WEB_ENTRIES"
+          :key="w.id"
+          class="flex flex-col justify-between rounded-xl border border-line bg-base-deep/30 p-3.5"
         >
-          <div class="flex items-baseline gap-2">
-            <span class="text-sm font-medium text-primary">{{ k.label }}</span>
-            <span class="text-xs text-tertiary">{{ k.hint }}</span>
+          <div>
+            <div class="text-sm font-medium text-primary">{{ w.label }}</div>
+            <p class="mt-1 text-xs leading-relaxed text-tertiary">{{ w.desc }}</p>
           </div>
-          <div class="mt-1 text-xs text-accent">⚡ {{ k.reaction }}</div>
+          <div class="mt-3 flex flex-wrap gap-2">
+            <button
+              class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition hover:opacity-90"
+              @click="runSlackAction(() => openWebEntryInApp(w.id))"
+            >
+              应用内打开
+            </button>
+            <button
+              class="rounded-lg border border-line bg-base-deep/40 px-3 py-1.5 text-xs text-secondary transition hover:bg-raised hover:text-primary"
+              @click="runSlackAction(() => openWebEntryInBrowser(w.url))"
+            >
+              浏览器打开
+            </button>
+          </div>
+        </div>
+
+        <!-- 摸鱼小游戏入口卡 -->
+        <div class="flex flex-col justify-between rounded-xl border border-line bg-base-deep/30 p-3.5">
+          <div>
+            <div class="text-sm font-medium text-primary">摸鱼突击（小游戏）</div>
+            <p class="mt-1 text-xs leading-relaxed text-tertiary">
+              支持 288px 迷你摸鱼小窗与大窗一键切换 · Esc 暂停 · 关窗不影响计时
+            </p>
+          </div>
+          <div class="mt-3 flex flex-wrap gap-1.5">
+            <button
+              class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition hover:opacity-90"
+              @click="runSlackAction(() => openSlackGame(true))"
+            >
+              小窗玩
+            </button>
+            <button
+              class="rounded-lg border border-line bg-base-deep/40 px-2.5 py-1.5 text-xs text-secondary transition hover:bg-raised hover:text-primary"
+              @click="runSlackAction(() => openSlackGame(false))"
+            >
+              大窗
+            </button>
+            <button
+              class="rounded-lg border border-line bg-base-deep/40 px-2.5 py-1.5 text-xs text-secondary transition hover:bg-raised hover:text-primary"
+              @click="runSlackAction(openGameResourceDir)"
+            >
+              资源目录
+            </button>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- 我的状态 -->
+    <!-- 我的状态：单列宽卡，名称/类型/反应与自定义特效整齐排布 -->
     <section class="rounded-2xl border border-line bg-surface p-5">
       <div class="mb-4 flex items-center justify-between">
         <div>
           <h3 class="text-sm font-medium text-secondary">我的状态</h3>
           <p class="mt-0.5 text-xs text-tertiary">
-            时间块绑定状态；改类型即改变它的反应
+            时间块绑定状态；修改类型即可切换对应反应，自定义状态支持配置加强特效
           </p>
         </div>
         <button
@@ -155,53 +255,54 @@ async function save() {
         </button>
       </div>
 
-      <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+      <div class="space-y-2.5">
         <div
           v-for="s in working"
           :key="s.id"
-          class="rounded-xl border border-line bg-base-deep/30 p-3"
+          class="rounded-xl border border-line bg-base-deep/30 p-3.5"
         >
           <div class="flex items-center gap-3">
             <div
-              class="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-2xl"
+              class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-2xl"
               :style="{ backgroundColor: s.color + '22' }"
             >
               <input
                 v-model="s.emoji"
                 maxlength="4"
                 class="w-full bg-transparent text-center outline-none"
-                title="表情"
+                title="图标"
               />
             </div>
-            <div class="min-w-0 flex-1 space-y-2">
-              <div class="flex items-center gap-2">
+
+            <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+              <input
+                v-model="s.label"
+                class="h-8 w-36 rounded-lg border border-line bg-base-deep/50 px-2.5 text-sm text-primary outline-none placeholder:text-tertiary/70 focus:border-accent"
+                placeholder="名称"
+              />
+              <select
+                v-model="s.kind"
+                class="h-8 rounded-lg border border-line bg-surface px-2.5 text-xs text-primary outline-none"
+                :title="KIND_MAP.get(s.kind)?.hint"
+                @change="handleKindChange(s)"
+              >
+                <option v-for="k in KINDS" :key="k.value" :value="k.value">
+                  {{ k.label }}
+                </option>
+              </select>
+              <label class="flex items-center gap-1.5 text-xs text-tertiary">
                 <input
-                  v-model="s.label"
-                  class="h-7 w-28 rounded-lg border border-line bg-base-deep/50 px-2 py-0 text-sm text-primary outline-none placeholder:text-tertiary/70 focus:border-accent"
-                  placeholder="名称"
+                  v-model="s.color"
+                  type="color"
+                  class="h-7 w-9 cursor-pointer rounded border-none bg-transparent"
                 />
-                <select
-                  v-model="s.kind"
-                  class="h-7 rounded-lg border border-line bg-surface px-2 py-0 text-xs text-primary outline-none"
-                  :title="KINDS.find((k) => k.value === s.kind)?.hint"
-                >
-                  <option v-for="k in KINDS" :key="k.value" :value="k.value">
-                    {{ k.label }}
-                  </option>
-                </select>
-                <label class="flex items-center gap-1 text-xs text-tertiary">
-                  <input
-                    v-model="s.color"
-                    type="color"
-                    class="h-7 w-9 cursor-pointer rounded border-none bg-transparent"
-                  />
-                  颜色
-                </label>
-              </div>
-              <p class="truncate text-xs text-accent">
-                ⚡ {{ KINDS.find((k) => k.value === s.kind)?.reaction }}
-              </p>
+                颜色
+              </label>
+              <span class="min-w-0 flex-1 truncate text-xs text-accent">
+                {{ KIND_MAP.get(s.kind)?.reaction }}
+              </span>
             </div>
+
             <button
               class="rounded-lg px-2 py-1 text-tertiary transition hover:bg-danger hover:text-on-accent disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
               :disabled="referencedIds.has(s.id)"
@@ -212,28 +313,27 @@ async function save() {
             </button>
           </div>
 
-          <!-- custom 类型：进入时特效配置区（总开关 + 从注册表渲染的多选 + 预览） -->
-          <div v-if="s.kind === 'custom'" class="mt-3 border-t border-line pt-2.5">
-            <div class="flex items-center justify-between">
-              <label class="flex items-center gap-2 text-xs text-secondary">
-                <input v-model="s.effectsEnabled" type="checkbox" class="h-4 w-4" />
-                进入时特效
-                <span class="text-tertiary">总开关临时关掉，不丢所选组合</span>
-              </label>
-              <button
-                class="rounded-lg border border-line bg-base-deep/40 px-2.5 py-1 text-xs text-secondary transition hover:bg-raised hover:text-primary disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
-                :disabled="(s.effects ?? []).length === 0"
-                title="立即完整播放一次所选特效"
-                @click="emit('preview', s)"
+          <!-- custom 类型：加强通知特效配置区（从注册表动态渲染选项） -->
+          <div
+            v-if="s.kind === 'custom'"
+            class="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-line/80 pt-3 pl-14"
+          >
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+              <label
+                class="flex items-center gap-2 text-xs font-medium text-primary"
+                title="关闭总开关可临时停用特效，同时保留下方已选组合"
               >
-                预览
-              </button>
-            </div>
-            <div class="mt-2 flex flex-wrap gap-x-5 gap-y-1.5 pl-6">
+                <input v-model="s.effectsEnabled" type="checkbox" class="h-4 w-4" />
+                启用加强特效
+              </label>
+
+              <span class="h-3.5 w-px bg-line"></span>
+
               <label
                 v-for="e in EFFECT_ENTRIES"
                 :key="e.key"
-                class="flex items-center gap-1.5 text-xs text-secondary"
+                class="flex items-center gap-1.5 text-xs transition"
+                :class="s.effectsEnabled === false ? 'text-tertiary' : 'text-secondary'"
               >
                 <input
                   type="checkbox"
@@ -244,72 +344,49 @@ async function save() {
                 {{ e.def.label }}
               </label>
             </div>
+
+            <button
+              class="rounded-lg border border-line bg-base-deep/40 px-3 py-1 text-xs text-secondary transition hover:bg-raised hover:text-primary disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+              :disabled="(s.effects ?? []).length === 0"
+              title="立即播放一次当前勾选的特效组合"
+              @click="emit('preview', s)"
+            >
+              预览特效
+            </button>
           </div>
         </div>
       </div>
+
+      <div class="mt-4 flex items-center justify-end gap-3">
+        <span v-if="saveError" class="text-xs text-danger">{{ saveError }}</span>
+        <span v-else-if="dirty" class="text-xs text-warning">有未保存的更改</span>
+        <button
+          class="rounded-xl bg-accent px-5 py-2 text-sm font-medium text-on-accent transition hover:opacity-90 disabled:opacity-40"
+          :disabled="!dirty"
+          @click="save"
+        >
+          保存状态
+        </button>
+      </div>
     </section>
 
-    <div class="flex items-center justify-end gap-3">
-      <span v-if="saveError" class="text-xs text-danger">{{ saveError }}</span>
-      <span v-else-if="dirty" class="text-xs text-warning">有未保存的更改</span>
-      <button
-        class="rounded-xl bg-accent px-5 py-2 text-sm font-medium text-on-accent transition hover:opacity-90 disabled:opacity-40"
-        :disabled="!dirty"
-        @click="save"
-      >
-        保存状态
-      </button>
-    </div>
-
-    <!-- 摸鱼：网页入口（应用内 WebView 窗口 / 系统浏览器） -->
+    <!-- 状态类型参考说明 -->
     <section class="rounded-2xl border border-line bg-surface p-5">
-      <h3 class="text-sm font-medium text-secondary">摸鱼</h3>
+      <h3 class="text-sm font-medium text-secondary">状态类型说明</h3>
       <p class="mt-0.5 text-xs text-tertiary">
-        独立窗口随时看，⌘⇧H 一键全部藏起
+        每种类型绑定不同提醒方式；结束前预告可在「设置」中关闭
       </p>
-      <div class="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+      <div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
         <div
-          v-for="w in WEB_ENTRIES"
-          :key="w.id"
+          v-for="k in KINDS"
+          :key="k.value"
           class="rounded-xl border border-line bg-base-deep/30 px-3 py-2.5"
         >
-          <div class="text-sm font-medium text-primary">{{ w.label }}</div>
-          <p class="mt-0.5 text-xs text-tertiary">登录一次，下次免登</p>
-          <div class="mt-2.5 flex gap-2">
-            <button
-              class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition hover:opacity-90"
-              @click="openWebEntryInApp(w.id)"
-            >
-              应用内打开
-            </button>
-            <button
-              class="rounded-lg border border-line bg-base-deep/40 px-3 py-1.5 text-xs text-secondary transition hover:bg-raised hover:text-primary"
-              @click="openWebEntryInBrowser(w.url)"
-            >
-              浏览器打开
-            </button>
+          <div class="flex items-baseline gap-2">
+            <span class="text-sm font-medium text-primary">{{ k.label }}</span>
+            <span class="text-xs text-tertiary">{{ k.hint }}</span>
           </div>
-        </div>
-        <!-- 第三张卡：摸鱼小游戏（本期入口） -->
-        <div class="rounded-xl border border-line bg-base-deep/30 px-3 py-2.5">
-          <div class="text-sm font-medium text-primary">摸鱼小游戏</div>
-          <p class="mt-0.5 text-xs text-tertiary">
-            像素屋顶夜战 · Esc 暂停 · 关窗不影响计时 · ⌘⇧H 一并掩护
-          </p>
-          <div class="mt-2.5 flex gap-2">
-            <button
-              class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent transition hover:opacity-90"
-              @click="invoke('toggle_game')"
-            >
-              打开游戏
-            </button>
-            <button
-              class="rounded-lg border border-line bg-base-deep/40 px-3 py-1.5 text-xs text-secondary transition hover:bg-raised hover:text-primary"
-              @click="invoke('open_game_dir')"
-            >
-              打开游戏资源目录
-            </button>
-          </div>
+          <div class="mt-1 text-xs text-accent">{{ k.reaction }}</div>
         </div>
       </div>
     </section>
